@@ -2,6 +2,7 @@ import os
 import numpy as np
 import pandas as pd
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.decomposition import PCA
 from gensim.models import Word2Vec
 from gensim.models.keyedvectors import KeyedVectors
 import pickle
@@ -157,10 +158,11 @@ class Word2VecExtractor:
 
 
 class CombinedFeatureExtractor:
-    def __init__(self, tfidf_max_features=10000, word2vec_size=100, combination_method='concatenate'):
+    def __init__(self, tfidf_max_features=10000, word2vec_size=100):
         self.tfidf_extractor = TFIDFExtractor(max_features=tfidf_max_features)
         self.word2vec_extractor = Word2VecExtractor(vector_size=word2vec_size)
-        self.combination_method = combination_method
+        self.word2vec_size = word2vec_size
+        self.pca = None
         self.tfidf_weight = 0.5
         self.word2vec_weight = 0.5
     
@@ -171,26 +173,47 @@ class CombinedFeatureExtractor:
         tfidf_matrix = self.tfidf_extractor.fit(texts)
         self.word2vec_extractor.train(tokenized_texts)
         
+        tfidf_vectors = tfidf_matrix.toarray()
+        n_samples = tfidf_vectors.shape[0]
+        n_features = tfidf_vectors.shape[1]
+        
+        pca_components = min(self.word2vec_size, n_samples - 1, n_features)
+        if pca_components < self.word2vec_size:
+            print(f"警告: 样本数量 {n_samples} 或特征数量 {n_features} 不足，PCA 将使用 {pca_components} 维而不是 {self.word2vec_size} 维")
+        
+        self.pca = PCA(n_components=pca_components)
+        self.pca.fit(tfidf_vectors)
+        
+        explained_var = sum(self.pca.explained_variance_ratio_)
+        print(f"PCA 降维到 {pca_components} 维，累计解释方差比例: {explained_var:.4f}")
+        
         return tfidf_matrix
     
     def transform(self, texts, tokenized_texts=None):
         if tokenized_texts is None:
             tokenized_texts = [text.split() for text in texts]
         
+        if self.pca is None:
+            raise ValueError("模型尚未训练，请先调用fit方法")
+        
         tfidf_vectors = self.tfidf_extractor.transform(texts).toarray()
         word2vec_vectors = self.word2vec_extractor.transform(tokenized_texts)
         
-        if self.combination_method == 'concatenate':
-            combined_vectors = np.concatenate([tfidf_vectors, word2vec_vectors], axis=1)
-        elif self.combination_method == 'weighted_sum':
-            if tfidf_vectors.shape[1] != word2vec_vectors.shape[1]:
-                min_dim = min(tfidf_vectors.shape[1], word2vec_vectors.shape[1])
-                tfidf_vectors = tfidf_vectors[:, :min_dim]
-                word2vec_vectors = word2vec_vectors[:, :min_dim]
-            
-            combined_vectors = self.tfidf_weight * tfidf_vectors + self.word2vec_weight * word2vec_vectors
-        else:
-            combined_vectors = np.concatenate([tfidf_vectors, word2vec_vectors], axis=1)
+        tfidf_reduced = self.pca.transform(tfidf_vectors)
+        
+        pca_dim = tfidf_reduced.shape[1]
+        word2vec_dim = word2vec_vectors.shape[1]
+        
+        if pca_dim != word2vec_dim:
+            print(f"警告: PCA降维后的维度 ({pca_dim}) 与 Word2Vec 维度 ({word2vec_dim}) 不一致")
+            min_dim = min(pca_dim, word2vec_dim)
+            tfidf_reduced = tfidf_reduced[:, :min_dim]
+            word2vec_vectors = word2vec_vectors[:, :min_dim]
+        
+        combined_vectors = (
+            self.tfidf_weight * tfidf_reduced + 
+            self.word2vec_weight * word2vec_vectors
+        )
         
         return combined_vectors
     

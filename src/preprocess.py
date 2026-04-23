@@ -16,6 +16,8 @@ class TextPreprocessor:
     
     def _load_stopwords(self, stopwords_path):
         stopwords = set()
+        if not os.path.exists(stopwords_path):
+            raise FileNotFoundError(f"停用词表文件不存在: {stopwords_path}")
         try:
             with open(stopwords_path, 'r', encoding='utf-8') as f:
                 for line in f:
@@ -23,8 +25,9 @@ class TextPreprocessor:
                     if line:
                         stopwords.add(line)
         except Exception as e:
-            print(f"警告: 加载停用词表失败: {e}")
-            print("将使用空的停用词表")
+            raise RuntimeError(f"加载停用词表失败: {e}") from e
+        if not stopwords:
+            raise ValueError("停用词表为空，请检查文件内容")
         return stopwords
     
     def clean_text(self, text):

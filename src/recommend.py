@@ -15,6 +15,11 @@ class DatabaseManager:
             parent_dir = os.path.dirname(current_dir)
             db_path = os.path.join(parent_dir, 'data', 'job_matching.db')
         self.db_path = db_path
+        
+        self._job_matches_cache = {}
+        self._resume_matches_cache = {}
+        self._cache_ttl = 300
+        
         self._init_database()
 
     def _get_connection(self):
@@ -22,11 +27,63 @@ class DatabaseManager:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _clear_cache(self):
+        self._job_matches_cache.clear()
+        self._resume_matches_cache.clear()
+
+    def _check_and_update_matches_table(self, cursor):
+        cursor.execute("PRAGMA table_info(matches)")
+        columns = [col['name'] for col in cursor.fetchall()]
+        
+        cursor.execute("PRAGMA index_list(matches)")
+        indexes = cursor.fetchall()
+        
+        has_new_unique = False
+        for idx in indexes:
+            cursor.execute(f"PRAGMA index_info({idx['name']})")
+            idx_info = cursor.fetchall()
+            idx_columns = [col['name'] for col in idx_info]
+            if idx_columns == ['job_id', 'resume_id']:
+                has_new_unique = True
+                break
+        
+        if not has_new_unique:
+            print("检测到旧的表结构，正在更新 matches 表的唯一约束...")
+            
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS matches_new (
+                    match_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id INTEGER NOT NULL,
+                    resume_id INTEGER NOT NULL,
+                    cosine_score REAL NOT NULL,
+                    keyword_score REAL NOT NULL,
+                    total_score REAL NOT NULL,
+                    match_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    is_active INTEGER DEFAULT 1,
+                    FOREIGN KEY (job_id) REFERENCES jobs (job_id),
+                    FOREIGN KEY (resume_id) REFERENCES resumes (resume_id),
+                    UNIQUE (job_id, resume_id)
+                )
+            ''')
+            
+            try:
+                cursor.execute('''
+                    INSERT INTO matches_new (job_id, resume_id, cosine_score, keyword_score, total_score, match_date, is_active)
+                    SELECT job_id, resume_id, cosine_score, keyword_score, total_score, match_date, is_active
+                    FROM matches
+                ''')
+            except:
+                pass
+            
+            cursor.execute('DROP TABLE IF EXISTS matches')
+            cursor.execute('ALTER TABLE matches_new RENAME TO matches')
+            
+            print("matches 表更新完成，唯一约束已改为 (job_id, resume_id)")
+
     def _init_database(self):
         conn = self._get_connection()
         cursor = conn.cursor()
 
-        # 岗位表
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS jobs (
                 job_id INTEGER PRIMARY KEY,
@@ -43,7 +100,6 @@ class DatabaseManager:
             )
         ''')
 
-        # 简历表
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS resumes (
                 resume_id INTEGER PRIMARY KEY,
@@ -62,24 +118,8 @@ class DatabaseManager:
             )
         ''')
 
-        # 匹配结果表
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS matches (
-                match_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                job_id INTEGER NOT NULL,
-                resume_id INTEGER NOT NULL,
-                cosine_score REAL NOT NULL,
-                keyword_score REAL NOT NULL,
-                total_score REAL NOT NULL,
-                match_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                is_active INTEGER DEFAULT 1,
-                FOREIGN KEY (job_id) REFERENCES jobs (job_id),
-                FOREIGN KEY (resume_id) REFERENCES resumes (resume_id),
-                UNIQUE (job_id, resume_id, match_date)
-            )
-        ''')
+        self._check_and_update_matches_table(cursor)
 
-        # 索引
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_matches_job_id ON matches (job_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_matches_resume_id ON matches (resume_id)')
         cursor.execute('CREATE INDEX IF NOT EXISTS idx_matches_total_score ON matches (total_score)')
@@ -127,6 +167,8 @@ class DatabaseManager:
         ''', (job_id, resume_id, cosine_score, keyword_score, total_score))
         conn.commit()
         conn.close()
+        
+        self._clear_cache()
 
     def get_job(self, job_id):
         conn = self._get_connection()

@@ -1,6 +1,8 @@
 import numpy as np
 import pandas as pd
 import re
+import jieba
+import jieba.posseg as pseg
 from sklearn.metrics.pairwise import cosine_similarity
 from collections import defaultdict
 
@@ -27,91 +29,120 @@ class SimilarityCalculator:
 
 
 class KeywordMatcher:
+    NOUN_TAGS = {'n', 'nr', 'ns', 'nt', 'nz', 'nl', 'ng', 'nw', 'nx'}
+    VERB_TAGS = {'v', 'vd', 'vn', 'vg', 'vi', 'vq', 'vx'}
+    ADJ_TAGS = {'a', 'ad', 'an', 'ag', 'al'}
+    
     def __init__(self):
-        self.must_keywords_patterns = [
-            r'必须\s+([^，。；,!?]+)',
-            r'必需\s+([^，。；,!?]+)',
-            r'要求\s+([^，。；,!?]+)',
-            r'需\s+([^，。；,!?]+)',
-            r'要\s+([^，。；,!?]+)'
-        ]
-        self.prefer_keywords_patterns = [
-            r'优先\s+([^，。；,!?]+)',
-            r'最好\s+([^，。；,!?]+)',
-            r'更佳\s+([^，。；,!?]+)',
-            r'加分\s+([^，。；,!?]+)',
-            r'有\s+([^，。；,!?]+)\s+经验优先'
-        ]
-        
-        self.must_weight = 0.3
-        self.prefer_weight = 0.15
-        self.base_weight = 0.55
+        self.noun_weight = 0.4
+        self.verb_weight = 0.35
+        self.adj_weight = 0.25
+        self.min_keyword_length = 2
     
-    def extract_keywords(self, text, patterns):
-        keywords = set()
-        for pattern in patterns:
-            matches = re.findall(pattern, text)
-            for match in matches:
-                if match.strip():
-                    keywords.add(match.strip())
-        return keywords
-    
-    def extract_must_keywords(self, job_requirements):
-        return self.extract_keywords(job_requirements, self.must_keywords_patterns)
-    
-    def extract_prefer_keywords(self, job_requirements):
-        return self.extract_keywords(job_requirements, self.prefer_keywords_patterns)
-    
-    def count_keyword_matches(self, keywords, resume_text):
-        if not keywords or not resume_text:
-            return 0
+    def extract_pos_keywords(self, text):
+        if not text or not isinstance(text, str):
+            return {'nouns': set(), 'verbs': set(), 'adjectives': set()}
         
-        match_count = 0
-        resume_text_lower = resume_text.lower()
+        nouns = set()
+        verbs = set()
+        adjectives = set()
         
-        for keyword in keywords:
-            keyword_lower = keyword.lower()
-            if keyword_lower in resume_text_lower:
-                match_count += 1
+        words = pseg.cut(text)
         
-        return match_count
+        for word, flag in words:
+            word_stripped = word.strip()
+            if not word_stripped or len(word_stripped) < self.min_keyword_length:
+                continue
+            
+            if flag in self.NOUN_TAGS:
+                nouns.add(word_stripped)
+            elif flag in self.VERB_TAGS:
+                verbs.add(word_stripped)
+            elif flag in self.ADJ_TAGS:
+                adjectives.add(word_stripped)
+        
+        return {
+            'nouns': nouns,
+            'verbs': verbs,
+            'adjectives': adjectives
+        }
+    
+    def calculate_jaccard_similarity(self, set1, set2):
+        if not set1 or not set2:
+            return 0.0
+        
+        intersection = len(set1 & set2)
+        union = len(set1 | set2)
+        
+        return intersection / union if union > 0 else 0.0
+    
+    def calculate_overlap_ratio(self, set1, set2):
+        if not set1 or not set2:
+            return 0.0
+        
+        intersection = len(set1 & set2)
+        return intersection / len(set1) if len(set1) > 0 else 0.0
+    
+    def extract_all_keywords(self, text):
+        pos_keywords = self.extract_pos_keywords(text)
+        all_keywords = set()
+        all_keywords.update(pos_keywords['nouns'])
+        all_keywords.update(pos_keywords['verbs'])
+        all_keywords.update(pos_keywords['adjectives'])
+        return all_keywords
     
     def calculate_keyword_score(self, job_requirements, resume_text):
         if not job_requirements or not resume_text:
             return 0.0
         
-        must_keywords = self.extract_must_keywords(job_requirements)
-        prefer_keywords = self.extract_prefer_keywords(job_requirements)
+        job_keywords = self.extract_pos_keywords(job_requirements)
+        resume_keywords = self.extract_pos_keywords(resume_text)
         
-        must_match_count = self.count_keyword_matches(must_keywords, resume_text)
-        prefer_match_count = self.count_keyword_matches(prefer_keywords, resume_text)
+        job_nouns = job_keywords['nouns']
+        job_verbs = job_keywords['verbs']
+        job_adjectives = job_keywords['adjectives']
         
-        must_score = 0.0
-        if must_keywords:
-            must_score = must_match_count / len(must_keywords)
+        resume_nouns = resume_keywords['nouns']
+        resume_verbs = resume_keywords['verbs']
+        resume_adjectives = resume_keywords['adjectives']
         
-        prefer_score = 0.0
-        if prefer_keywords:
-            prefer_score = prefer_match_count / len(prefer_keywords)
+        print(f"岗位关键词 - 名词: {job_nouns}, 动词: {job_verbs}, 形容词: {job_adjectives}")
+        print(f"简历关键词 - 名词: {resume_nouns}, 动词: {resume_verbs}, 形容词: {resume_adjectives}")
         
-        total_keyword_score = (must_score * self.must_weight) + (prefer_score * self.prefer_weight)
+        noun_score = self.calculate_overlap_ratio(job_nouns, resume_nouns)
+        verb_score = self.calculate_overlap_ratio(job_verbs, resume_verbs)
+        adj_score = self.calculate_overlap_ratio(job_adjectives, resume_adjectives)
+        
+        print(f"名词匹配得分: {noun_score:.4f}, 动词匹配得分: {verb_score:.4f}, 形容词匹配得分: {adj_score:.4f}")
+        
+        total_keyword_score = (
+            noun_score * self.noun_weight +
+            verb_score * self.verb_weight +
+            adj_score * self.adj_weight
+        )
         
         return total_keyword_score
     
-    def set_weights(self, must_weight, prefer_weight, base_weight=None):
-        total = must_weight + prefer_weight
-        if base_weight is None:
-            base_weight = 1.0 - total
+    def set_weights(self, noun_weight=0.4, verb_weight=0.35, adj_weight=0.25):
+        total = noun_weight + verb_weight + adj_weight
+        if abs(total - 1.0) > 0.001:
+            noun_weight = noun_weight / total
+            verb_weight = verb_weight / total
+            adj_weight = adj_weight / total
         
-        if abs(must_weight + prefer_weight + base_weight - 1.0) > 0.001:
-            total_weights = must_weight + prefer_weight + base_weight
-            must_weight = must_weight / total_weights
-            prefer_weight = prefer_weight / total_weights
-            base_weight = base_weight / total_weights
+        self.noun_weight = noun_weight
+        self.verb_weight = verb_weight
+        self.adj_weight = adj_weight
+    
+    def get_keyword_intersection(self, job_requirements, resume_text):
+        job_keywords = self.extract_all_keywords(job_requirements)
+        resume_keywords = self.extract_all_keywords(resume_text)
         
-        self.must_weight = must_weight
-        self.prefer_weight = prefer_weight
-        self.base_weight = base_weight
+        return {
+            'intersection': job_keywords & resume_keywords,
+            'job_keywords': job_keywords,
+            'resume_keywords': resume_keywords
+        }
 
 
 class JobMatcher:
