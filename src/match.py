@@ -146,9 +146,10 @@ class KeywordMatcher:
 
 
 class JobMatcher:
-    def __init__(self):
+    def __init__(self, weighted_matcher=None):
         self.similarity_calculator = SimilarityCalculator()
         self.keyword_matcher = KeywordMatcher()
+        self.weighted_matcher = weighted_matcher
     
     def calculate_match_score(self, job_vector, resume_vector, job_requirements, resume_text, 
                               cosine_weight=0.5, keyword_weight=0.5):
@@ -195,7 +196,7 @@ class JobMatcher:
         return matches
     
     def match_job_to_resumes(self, job_vector, job_requirements, resume_vectors, resume_texts_list,
-                              resume_ids=None, top_n=None, cosine_weight=0.5, keyword_weight=0.5):
+                              resume_ids=None, top_n=None, cosine_weight=0.5, keyword_weight=0.5, job_id=None):
         if resume_ids is None:
             resume_ids = list(range(len(resume_vectors)))
         
@@ -211,12 +212,32 @@ class JobMatcher:
                 job_vector, resume_vec, job_requirements, resume_text,
                 cosine_weight, keyword_weight
             )
-            matches.append({
+            
+            match_result = {
                 'resume_id': resume_id,
                 'cosine_score': scores['cosine_score'],
                 'keyword_score': scores['keyword_score'],
-                'total_score': scores['total_score']
-            })
+                'total_score': scores['total_score'],
+                'weighted_score': scores['total_score'],
+                'passed_filter': True,
+                'missing_must': [],
+                'found_exclude': [],
+                'matched_keywords': []
+            }
+            
+            if self.weighted_matcher is not None and job_id is not None:
+                filter_result = self.weighted_matcher.filter_and_score(
+                    job_id, resume_text, base_score=scores['total_score']
+                )
+                
+                match_result['weighted_score'] = filter_result['weighted_score']
+                match_result['total_score'] = filter_result['weighted_score']
+                match_result['passed_filter'] = filter_result['passed']
+                match_result['missing_must'] = filter_result['missing_must']
+                match_result['found_exclude'] = filter_result['found_exclude']
+                match_result['matched_keywords'] = filter_result['matched_keywords']
+            
+            matches.append(match_result)
         
         matches.sort(key=lambda x: x['total_score'], reverse=True)
         
@@ -233,7 +254,7 @@ class JobMatcher:
         for i, (job_vec, job_req, job_id) in enumerate(zip(job_vectors, job_requirements_list, job_ids)):
             matches = self.match_job_to_resumes(
                 job_vec, job_req, resume_vectors, resume_texts_list,
-                resume_ids, top_n, cosine_weight, keyword_weight
+                resume_ids, top_n, cosine_weight, keyword_weight, job_id
             )
             all_matches[job_id] = matches
         

@@ -157,14 +157,35 @@ class DatabaseManager:
         conn.commit()
         conn.close()
 
-    def add_match(self, job_id, resume_id, cosine_score, keyword_score, total_score):
+    def add_match(self, job_id, resume_id, cosine_score, keyword_score, total_score,
+                  batch_id=None, weighted_score=None, passed_filter=True,
+                  filter_reason='', weight_config_snapshot=None):
         conn = self._get_connection()
         cursor = conn.cursor()
+        
         cursor.execute('''
             INSERT OR REPLACE INTO matches 
             (job_id, resume_id, cosine_score, keyword_score, total_score, match_date)
             VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ''', (job_id, resume_id, cosine_score, keyword_score, total_score))
+        
+        if batch_id is None:
+            batch_id = f"REAL_TIME_{datetime.now().strftime('%Y%m%d%H%M%S')}"
+        
+        if weighted_score is None:
+            weighted_score = total_score
+        
+        import json
+        config_json = json.dumps(weight_config_snapshot, ensure_ascii=False) if weight_config_snapshot else None
+        
+        cursor.execute('''
+            INSERT INTO match_history 
+            (batch_id, job_id, resume_id, cosine_score, keyword_score, total_score, 
+             weighted_score, passed_filter, filter_reason, weight_config_snapshot)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ''', (batch_id, job_id, resume_id, cosine_score, keyword_score, total_score,
+              weighted_score, 1 if passed_filter else 0, filter_reason, config_json))
+        
         conn.commit()
         conn.close()
         

@@ -72,6 +72,8 @@ class WeightConfig:
 
 
 class WeightManager:
+    _global_config_cache = {}
+    
     def __init__(self, db_path=None):
         if db_path is None:
             current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -79,6 +81,7 @@ class WeightManager:
             db_path = os.path.join(parent_dir, 'data', 'job_matching.db')
         
         self.db_path = db_path
+        self._config_cache = self._global_config_cache
         self._ensure_table()
     
     def _get_connection(self):
@@ -111,6 +114,9 @@ class WeightManager:
         conn.close()
     
     def get_job_config(self, job_id):
+        if job_id in self._config_cache:
+            return self._config_cache[job_id]
+        
         conn = self._get_connection()
         cursor = conn.cursor()
         
@@ -120,9 +126,12 @@ class WeightManager:
         conn.close()
         
         if row and row['weight_config']:
-            return WeightConfig.from_json(row['weight_config'])
+            config = WeightConfig.from_json(row['weight_config'])
+        else:
+            config = WeightConfig()
         
-        return WeightConfig()
+        self._config_cache[job_id] = config
+        return config
     
     def save_job_config(self, job_id, config):
         conn = self._get_connection()
@@ -137,6 +146,8 @@ class WeightManager:
         
         conn.commit()
         conn.close()
+        
+        self._config_cache[job_id] = config
     
     def update_keyword_weight(self, job_id, keyword, weight):
         config = self.get_job_config(job_id)

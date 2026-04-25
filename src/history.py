@@ -91,7 +91,7 @@ class MatchHistory:
     
     def save_match_result(self, batch_id, job_id, resume_id, cosine_score, keyword_score, 
                           total_score, weighted_score=None, passed_filter=True, 
-                          filter_reason='', weight_config_snapshot=None):
+                          filter_reason='', weight_config_snapshot=None, callback=None):
         conn = self._get_connection()
         cursor = conn.cursor()
         
@@ -107,8 +107,11 @@ class MatchHistory:
         
         conn.commit()
         conn.close()
+        
+        if callback is not None and callable(callback):
+            callback()
     
-    def save_batch_results(self, batch_id, results):
+    def save_batch_results(self, batch_id, results, callback=None):
         conn = self._get_connection()
         cursor = conn.cursor()
         
@@ -135,6 +138,9 @@ class MatchHistory:
         
         conn.commit()
         conn.close()
+        
+        if callback is not None and callable(callback):
+            callback()
     
     def get_history_by_job(self, job_id, start_date=None, end_date=None, limit=None):
         conn = self._get_connection()

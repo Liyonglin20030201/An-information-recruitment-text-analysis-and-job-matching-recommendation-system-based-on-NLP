@@ -297,6 +297,10 @@ class ResumeParser:
                     text_parts.append(page_text)
         
         full_text = '\n'.join(text_parts)
+        
+        if not full_text or len(full_text.strip()) < 10:
+            raise ValueError(f"PDF 文本提取失败或内容过短，无法解析。可能是扫描版 PDF 或内容为空。")
+        
         return self.parse_text(full_text)
     
     def parse_file(self, file_path):
