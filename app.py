@@ -1,6 +1,10 @@
 import os
 import sys
-from flask import Flask, render_template, request, jsonify, redirect, url_for, flash
+import json
+from datetime import datetime, timedelta
+from flask import Flask, render_template, request, jsonify, redirect, url_for, flash, make_response, send_file
+from werkzeug.utils import secure_filename
+import sqlite3
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, current_dir)
@@ -9,6 +13,10 @@ from src.preprocess import TextPreprocessor, load_jobs_data, load_resumes_data
 from src.feature_extract import CombinedFeatureExtractor
 from src.match import JobMatcher
 from src.recommend import DatabaseManager, Recommender
+from src.parser import ResumeParser
+from src.weight_manager import WeightManager, WeightedKeywordMatcher, WeightConfig
+from src.history import MatchHistory
+from src.exporter import ExcelExporter
 
 
 app = Flask(__name__)
@@ -24,11 +32,30 @@ jobs_df = None
 resumes_df = None
 job_vectors = None
 resume_vectors = None
+resume_parser = None
+weight_manager = None
+weighted_matcher = None
+match_history = None
+excel_exporter = None
+
+UPLOAD_FOLDER = os.path.join(current_dir, 'uploads')
+ALLOWED_EXTENSIONS = {'docx', 'pdf'}
+
+if not os.path.exists(UPLOAD_FOLDER):
+    os.makedirs(UPLOAD_FOLDER)
+
+app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
+
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
 
 def initialize_system():
     global db_manager, recommender, preprocessor, matcher, feature_extractor
     global jobs_df, resumes_df, job_vectors, resume_vectors
+    global resume_parser, weight_manager, weighted_matcher, match_history, excel_exporter
     
     print("正在初始化系统...")
     
@@ -36,6 +63,11 @@ def initialize_system():
     recommender = Recommender(db_manager)
     preprocessor = TextPreprocessor()
     matcher = JobMatcher()
+    resume_parser = ResumeParser()
+    weight_manager = WeightManager()
+    weighted_matcher = WeightedKeywordMatcher(weight_manager)
+    match_history = MatchHistory()
+    excel_exporter = ExcelExporter()
     
     try:
         jobs_df = load_jobs_data()
@@ -270,6 +302,521 @@ def api_stats():
     
     stats = db_manager.get_match_statistics()
     return jsonify({'success': True, 'stats': stats})
+
+
+@app.route('/resume/upload', methods=['GET', 'POST'])
+def upload_resume():
+    if db_manager is None or resume_parser is None:
+        return render_template('error.html', message="系统尚未初始化")
+    
+    if request.method == 'POST':
+        if 'resume_file' not in request.files:
+            flash('没有选择文件', 'error')
+            return redirect(request.url)
+        
+        file = request.files['resume_file']
+        
+        if file.filename == '':
+            flash('没有选择文件', 'error')
+            return redirect(request.url)
+        
+        if file and allowed_file(file.filename):
+            filename = secure_filename(file.filename)
+            timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+            filename = f"{timestamp}_{filename}"
+            filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+            file.save(filepath)
+            
+            try:
+                parsed_data = resume_parser.parse_file(filepath)
+                
+                combined_text = resume_parser.get_combined_text(parsed_data)
+                processed_text = preprocessor.preprocess_text(combined_text)
+                
+                return render_template('upload_result.html', 
+                                     parsed_data=parsed_data,
+                                     processed_text=processed_text,
+                                     filename=filename)
+            except Exception as e:
+                flash(f'解析简历失败: {str(e)}', 'error')
+                return redirect(request.url)
+        else:
+            flash('不支持的文件格式，仅支持 .docx 和 .pdf 格式', 'error')
+            return redirect(request.url)
+    
+    return render_template('upload.html')
+
+
+@app.route('/api/resume/parse', methods=['POST'])
+def api_parse_resume():
+    if resume_parser is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    if 'resume_file' not in request.files:
+        return jsonify({'success': False, 'message': '没有选择文件'})
+    
+    file = request.files['resume_file']
+    
+    if file.filename == '':
+        return jsonify({'success': False, 'message': '没有选择文件'})
+    
+    if file and allowed_file(file.filename):
+        filename = secure_filename(file.filename)
+        timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+        filename = f"{timestamp}_{filename}"
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        file.save(filepath)
+        
+        try:
+            parsed_data = resume_parser.parse_file(filepath)
+            
+            combined_text = resume_parser.get_combined_text(parsed_data)
+            processed_text = preprocessor.preprocess_text(combined_text)
+            
+            return jsonify({
+                'success': True,
+                'parsed_data': parsed_data,
+                'processed_text': processed_text
+            })
+        except Exception as e:
+            return jsonify({'success': False, 'message': str(e)})
+    else:
+        return jsonify({'success': False, 'message': '不支持的文件格式'})
+
+
+@app.route('/job/<int:job_id>/weights', methods=['GET', 'POST'])
+def job_weights(job_id):
+    if db_manager is None or weight_manager is None:
+        return render_template('error.html', message="系统尚未初始化")
+    
+    job = db_manager.get_job(job_id)
+    if job is None:
+        return render_template('error.html', message=f"岗位ID {job_id} 不存在")
+    
+    if request.method == 'POST':
+        config = weight_manager.get_job_config(job_id)
+        
+        keyword = request.form.get('keyword')
+        weight = request.form.get('weight')
+        is_must = request.form.get('is_must') == 'on'
+        is_exclude = request.form.get('is_exclude') == 'on'
+        action = request.form.get('action')
+        
+        if action == 'add' and keyword:
+            if weight:
+                try:
+                    weight_value = float(weight)
+                    config.add_keyword(keyword, weight_value)
+                except:
+                    config.add_keyword(keyword, 1.0)
+            else:
+                config.add_keyword(keyword, 1.0)
+            
+            if is_must:
+                config.set_must(keyword, True)
+            if is_exclude:
+                config.set_exclude(keyword, True)
+            
+            weight_manager.save_job_config(job_id, config)
+            flash('关键词权重已添加', 'success')
+        
+        elif action == 'remove' and keyword:
+            config.remove_keyword(keyword)
+            weight_manager.save_job_config(job_id, config)
+            flash('关键词权重已移除', 'success')
+        
+        elif action == 'update_must':
+            must_keyword = request.form.get('must_keyword')
+            must_value = request.form.get('must_value') == 'true'
+            if must_keyword:
+                config.set_must(must_keyword, must_value)
+                weight_manager.save_job_config(job_id, config)
+                return jsonify({'success': True})
+        
+        elif action == 'update_exclude':
+            exclude_keyword = request.form.get('exclude_keyword')
+            exclude_value = request.form.get('exclude_value') == 'true'
+            if exclude_keyword:
+                config.set_exclude(exclude_keyword, exclude_value)
+                weight_manager.save_job_config(job_id, config)
+                return jsonify({'success': True})
+        
+        elif action == 'update_weight':
+            update_keyword = request.form.get('update_keyword')
+            update_weight = request.form.get('update_weight')
+            if update_keyword and update_weight:
+                try:
+                    weight_value = float(update_weight)
+                    config.add_keyword(update_keyword, weight_value)
+                    weight_manager.save_job_config(job_id, config)
+                    return jsonify({'success': True})
+                except:
+                    return jsonify({'success': False, 'message': '无效的权重值'})
+        
+        return redirect(url_for('job_weights', job_id=job_id))
+    
+    config = weight_manager.get_job_config(job_id)
+    
+    return render_template('job_weights.html', 
+                         job=job, 
+                         config=config)
+
+
+@app.route('/api/job/<int:job_id>/weights', methods=['GET', 'PUT'])
+def api_job_weights(job_id):
+    if weight_manager is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    if request.method == 'GET':
+        config = weight_manager.get_job_config(job_id)
+        return jsonify({
+            'success': True,
+            'config': config.to_dict()
+        })
+    
+    elif request.method == 'PUT':
+        data = request.json
+        config_dict = data.get('config')
+        
+        if config_dict:
+            config = WeightConfig.from_dict(config_dict)
+            weight_manager.save_job_config(job_id, config)
+            return jsonify({'success': True, 'message': '权重配置已保存'})
+        
+        return jsonify({'success': False, 'message': '无效的配置数据'})
+
+
+@app.route('/history', methods=['GET'])
+def history_page():
+    if match_history is None or db_manager is None:
+        return render_template('error.html', message="系统尚未初始化")
+    
+    batches = match_history.get_all_batches(limit=50)
+    all_jobs = db_manager.get_all_jobs()
+    all_resumes = db_manager.get_all_resumes()
+    
+    return render_template('history.html', 
+                         batches=batches,
+                         jobs=all_jobs,
+                         resumes=all_resumes)
+
+
+@app.route('/api/history/batches', methods=['GET'])
+def api_history_batches():
+    if match_history is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    limit = request.args.get('limit', 50, type=int)
+    batches = match_history.get_all_batches(limit=limit)
+    
+    return jsonify({
+        'success': True,
+        'batches': batches
+    })
+
+
+@app.route('/api/history/batch/<batch_id>', methods=['GET'])
+def api_history_batch(batch_id):
+    if match_history is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    batch_data = match_history.get_batch_history(batch_id)
+    
+    if batch_data:
+        return jsonify({
+            'success': True,
+            'batch_info': batch_data['batch_info'],
+            'matches': batch_data['matches']
+        })
+    
+    return jsonify({'success': False, 'message': '批次不存在'})
+
+
+@app.route('/api/history/job/<int:job_id>', methods=['GET'])
+def api_history_job(job_id):
+    if match_history is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    start_date_str = request.args.get('start_date')
+    end_date_str = request.args.get('end_date')
+    limit = request.args.get('limit', 100, type=int)
+    
+    start_date = None
+    end_date = None
+    
+    if start_date_str:
+        try:
+            start_date = datetime.strptime(start_date_str, '%Y-%m-%d')
+        except:
+            pass
+    
+    if end_date_str:
+        try:
+            end_date = datetime.strptime(end_date_str, '%Y-%m-%d')
+        except:
+            pass
+    
+    history = match_history.get_history_by_job(
+        job_id, 
+        start_date=start_date, 
+        end_date=end_date,
+        limit=limit
+    )
+    
+    return jsonify({
+        'success': True,
+        'history': history
+    })
+
+
+@app.route('/api/history/resume/<int:resume_id>', methods=['GET'])
+def api_history_resume(resume_id):
+    if match_history is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    start_date_str = request.args.get('start_date')
+    end_date_str = request.args.get('end_date')
+    limit = request.args.get('limit', 100, type=int)
+    
+    start_date = None
+    end_date = None
+    
+    if start_date_str:
+        try:
+            start_date = datetime.strptime(start_date_str, '%Y-%m-%d')
+        except:
+            pass
+    
+    if end_date_str:
+        try:
+            end_date = datetime.strptime(end_date_str, '%Y-%m-%d')
+        except:
+            pass
+    
+    history = match_history.get_history_by_resume(
+        resume_id, 
+        start_date=start_date, 
+        end_date=end_date,
+        limit=limit
+    )
+    
+    return jsonify({
+        'success': True,
+        'history': history
+    })
+
+
+@app.route('/api/history/statistics', methods=['GET'])
+def api_history_statistics():
+    if match_history is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    start_date_str = request.args.get('start_date')
+    end_date_str = request.args.get('end_date')
+    
+    start_date = None
+    end_date = None
+    
+    if start_date_str:
+        try:
+            start_date = datetime.strptime(start_date_str, '%Y-%m-%d')
+        except:
+            pass
+    
+    if end_date_str:
+        try:
+            end_date = datetime.strptime(end_date_str, '%Y-%m-%d')
+        except:
+            pass
+    
+    stats = match_history.get_statistics(start_date=start_date, end_date=end_date)
+    
+    return jsonify({
+        'success': True,
+        'statistics': stats
+    })
+
+
+@app.route('/export/job/<int:job_id>', methods=['GET'])
+def export_job_matches(job_id):
+    if db_manager is None or recommender is None or excel_exporter is None or weight_manager is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    job = db_manager.get_job(job_id)
+    if job is None:
+        return render_template('error.html', message=f"岗位ID {job_id} 不存在")
+    
+    matches = recommender.recommend_resumes_for_job(job_id, top_n=50)
+    
+    for match in matches:
+        resume = db_manager.get_resume(match['resume_id'])
+        if resume:
+            match.update(resume)
+    
+    output_dir = os.path.join(current_dir, 'exports')
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+    
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    filename = f"岗位匹配报告_{job['job_title']}_{timestamp}.xlsx"
+    output_path = os.path.join(output_dir, filename)
+    
+    job_info = dict(job)
+    config = weight_manager.get_job_config(job_id)
+    job_info['weight_config'] = config.to_dict()
+    
+    excel_exporter.export_job_matches(job_info, matches, output_path)
+    
+    return send_file(output_path, as_attachment=True, download_name=filename)
+
+
+@app.route('/export/resume/<int:resume_id>', methods=['GET'])
+def export_resume_matches(resume_id):
+    if db_manager is None or recommender is None or excel_exporter is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    resume = db_manager.get_resume(resume_id)
+    if resume is None:
+        return render_template('error.html', message=f"简历ID {resume_id} 不存在")
+    
+    matches = recommender.recommend_jobs_for_resume(resume_id, top_n=50)
+    
+    for match in matches:
+        job = db_manager.get_job(match['job_id'])
+        if job:
+            match.update(job)
+    
+    output_dir = os.path.join(current_dir, 'exports')
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+    
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    filename = f"简历匹配报告_{resume['name']}_{timestamp}.xlsx"
+    output_path = os.path.join(output_dir, filename)
+    
+    resume_info = dict(resume)
+    
+    excel_exporter.export_resume_matches(resume_info, matches, output_path)
+    
+    return send_file(output_path, as_attachment=True, download_name=filename)
+
+
+@app.route('/export/history/<batch_id>', methods=['GET'])
+def export_history_batch(batch_id):
+    if match_history is None or excel_exporter is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    batch_data = match_history.get_batch_history(batch_id)
+    
+    if batch_data is None:
+        return render_template('error.html', message=f"批次ID {batch_id} 不存在")
+    
+    output_dir = os.path.join(current_dir, 'exports')
+    if not os.path.exists(output_dir):
+        os.makedirs(output_dir)
+    
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    filename = f"历史批次报告_{batch_id}_{timestamp}.xlsx"
+    output_path = os.path.join(output_dir, filename)
+    
+    excel_exporter.export_batch_history(
+        batch_data['batch_info'], 
+        batch_data['matches'], 
+        output_path
+    )
+    
+    return send_file(output_path, as_attachment=True, download_name=filename)
+
+
+@app.route('/api/match/weighted/job', methods=['POST'])
+def api_match_weighted_job():
+    if db_manager is None or match_history is None or weighted_matcher is None:
+        return jsonify({'success': False, 'message': '系统尚未初始化'})
+    
+    data = request.json
+    job_id = data.get('job_id')
+    top_n = data.get('top_n', 10)
+    min_score = data.get('min_score', 0.0)
+    save_history = data.get('save_history', True)
+    
+    if job_id is None:
+        return jsonify({'success': False, 'message': '请提供岗位ID'})
+    
+    try:
+        job_id = int(job_id)
+        job = db_manager.get_job(job_id)
+        
+        if job is None:
+            return jsonify({'success': False, 'message': f'岗位ID {job_id} 不存在'})
+        
+        recommendations = recommender.recommend_resumes_for_job(job_id, top_n=top_n, min_score=min_score)
+        
+        weighted_results = []
+        for rec in recommendations:
+            resume = db_manager.get_resume(rec['resume_id'])
+            if resume:
+                resume_text = ' '.join([
+                    str(resume.get('skills', '')),
+                    str(resume.get('experience', '')),
+                    str(resume.get('projects', ''))
+                ])
+                
+                filter_result = weighted_matcher.filter_and_score(
+                    job_id, resume_text, base_score=rec['total_score']
+                )
+                
+                weighted_result = dict(rec)
+                weighted_result.update({
+                    'passed_filter': filter_result['passed'],
+                    'missing_must': filter_result['missing_must'],
+                    'found_exclude': filter_result['found_exclude'],
+                    'weighted_score': filter_result['weighted_score'],
+                    'matched_keywords': filter_result['matched_keywords']
+                })
+                
+                weighted_results.append(weighted_result)
+        
+        weighted_results.sort(key=lambda x: x['weighted_score'], reverse=True)
+        
+        if save_history:
+            config = weight_manager.get_job_config(job_id)
+            config_snapshot = config.to_dict()
+            
+            batch_id = match_history.create_batch(
+                batch_type='weighted_job_match',
+                description=f"加权匹配 - 岗位: {job.get('job_title', 'Unknown')}",
+                job_ids=[job_id],
+                parameters={'top_n': top_n, 'min_score': min_score, 'weighted': True}
+            )
+            
+            history_records = []
+            for wr in weighted_results:
+                history_records.append({
+                    'job_id': job_id,
+                    'resume_id': wr['resume_id'],
+                    'cosine_score': wr['cosine_score'],
+                    'keyword_score': wr['keyword_score'],
+                    'total_score': wr['total_score'],
+                    'weighted_score': wr['weighted_score'],
+                    'passed_filter': wr['passed_filter'],
+                    'filter_reason': '缺少必须项: ' + ', '.join(wr['missing_must']) if wr['missing_must'] else '',
+                    'weight_config_snapshot': config_snapshot
+                })
+            
+            match_history.save_batch_results(batch_id, history_records)
+            
+            for wr in weighted_results:
+                wr['batch_id'] = batch_id
+        
+        return jsonify({
+            'success': True,
+            'job': job,
+            'recommendations': weighted_results
+        })
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({'success': False, 'message': str(e)})
 
 
 def create_templates():
